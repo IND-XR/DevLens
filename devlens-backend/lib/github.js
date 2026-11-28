@@ -4,13 +4,66 @@ const octokit = new Octokit({
   auth: process.env.GITHUB_TOKEN,
 });
 
+export const MAX_SOURCE_FILE_BYTES = 50 * 1024;
+export const MAX_ANALYZED_FILES = 15;
+
+const SOURCE_EXTENSIONS = new Set([
+  ".c", ".cc", ".cpp", ".cs", ".css", ".cjs", ".cts", ".go", ".h",
+  ".hpp", ".html", ".java", ".js", ".jsx", ".kt", ".less", ".mjs",
+  ".mts", ".php", ".py", ".rb", ".rs", ".sass", ".scala", ".scss",
+  ".sh", ".sql", ".svelte", ".swift", ".ts", ".tsx", ".vue",
+]);
+const EXCLUDED_DIRECTORIES = new Set([
+  ".git", ".next", ".nuxt", ".cache", "build", "coverage", "dist",
+  "gen", "generated", "node_modules", "out", "target", "vendor",
+]);
+const EXCLUDED_FILENAMES = new Set([
+  "cargo.lock", "composer.lock", "gemfile.lock", "go.sum", "package-lock.json",
+  "pnpm-lock.yaml", "poetry.lock", "yarn.lock",
+]);
+
+export function filterSourceFiles(tree) {
+  const blobs = tree.filter((item) => item.type === "blob" && item.path);
+  const files = [];
+
+  for (const item of blobs) {
+    const path = item.path.toLowerCase();
+    const segments = path.split("/");
+    const filename = segments[segments.length - 1];
+    const extensionIndex = filename.lastIndexOf(".");
+    const extension =
+      extensionIndex >= 0 ? filename.slice(extensionIndex) : "";
+
+    if (
+      segments.some((segment) => EXCLUDED_DIRECTORIES.has(segment)) ||
+      EXCLUDED_FILENAMES.has(filename) ||
+      filename.endsWith(".lock") ||
+      /(?:^|[.-])[^/]*\.min\.(?:js|css)$/.test(filename) ||
+      /\.(?:generated|g|pb)\.[^.]+$/.test(filename) ||
+      /(?:^|[-_])(?:generated|bundle)\.[^.]+$/.test(filename) ||
+      !SOURCE_EXTENSIONS.has(extension) ||
+      (Number.isFinite(item.size) && item.size > MAX_SOURCE_FILE_BYTES)
+    ) {
+      continue;
+    }
+
+    files.push(item);
+  }
+
+  return {
+    files,
+    totalFiles: blobs.length,
+    skippedFiles: blobs.length - files.length,
+  };
+}
+
 /**
  * GitHub repo URL se owner aur repo name nikalta hai
  * e.g. "https://github.com/vercel/next.js" -> { owner: "vercel", repo: "next.js" }
  */
 export function parseGithubUrl(url) {
   const cleaned = url.replace(/\.git$/, "").replace(/\/$/, "");
-  const match = cleaned.match(/github\.com\/([^/]+)\/([^/]+)/);
+  const match = cleaned.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
   if (!match) throw new Error("Invalid GitHub URL");
   return { owner: match[1], repo: match[2] };
 }
@@ -25,6 +78,7 @@ export async function getRepoMetadata(owner, repo) {
     description: data.description,
     primaryLanguage: data.language,
     stars: data.stargazers_count,
+    forks: data.forks_count,
     defaultBranch: data.default_branch,
   };
 }
@@ -41,15 +95,25 @@ export async function getFileTree(owner, repo, branch) {
     recursive: "true",
   });
 
-  // Sirf code files rakho, binary/lockfiles/node_modules skip karo
-  const CODE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".py", ".java", ".go", ".rb", ".php", ".cs", ".cpp", ".c"];
-  const SKIP_PATTERNS = ["node_modules/", "dist/", "build/", ".next/", "vendor/", "package-lock.json"];
+  const filtered = filterSourceFiles(data.tree);
+  const files = filtered.files.slice(0, MAX_ANALYZED_FILES);
+  const skippedFiles = filtered.totalFiles - files.length;
 
-  return data.tree.filter((item) => {
-    if (item.type !== "blob" || !item.path) return false;
-    if (SKIP_PATTERNS.some((p) => item.path.includes(p))) return false;
-    return CODE_EXTENSIONS.some((ext) => item.path.endsWith(ext));
-  });
+  console.info(
+    "[analysis] GitHub tree files=%d source_candidates=%d selected=%d skipped=%d truncated=%s",
+    filtered.totalFiles,
+    filtered.files.length,
+    files.length,
+    skippedFiles,
+    Boolean(data.truncated)
+  );
+
+  return {
+    ...filtered,
+    files,
+    skippedFiles,
+    truncated: Boolean(data.truncated),
+  };
 }
 
 /**
@@ -60,7 +124,14 @@ export async function getFileContent(owner, repo, path) {
   if (Array.isArray(data) || data.type !== "file" || !data.content) {
     throw new Error(`Cannot read file content: ${path}`);
   }
-  return Buffer.from(data.content, "base64").toString("utf-8");
+  const content = Buffer.from(data.content, "base64").toString("utf-8");
+  if (Buffer.byteLength(content, "utf8") > MAX_SOURCE_FILE_BYTES) {
+    throw new Error(`Source file exceeds the 50 KB analysis limit: ${path}`);
+  }
+  if (content.includes("\u0000")) {
+    throw new Error(`Binary file is not supported for analysis: ${path}`);
+  }
+  return content;
 }
 
 /**
