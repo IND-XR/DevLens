@@ -1,153 +1,405 @@
+
 import express from "express";
 import { createHash, randomBytes } from "node:crypto";
 import jwt from "jsonwebtoken";
 import rateLimit from "express-rate-limit";
 
-import User, { hashPassword } from "../models/User.js";
+import User, {
+  hashPassword,
+  isValidPassword,
+} from "../models/User.js";
+
 import { requireAuth } from "../middleware/authMiddleware.js";
+
 import {
   isPasswordResetEmailConfigured,
   sendPasswordResetEmail,
 } from "../services/passwordResetEmail.js";
 
-export const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+/* ========================================
+   Configuration
+   ======================================== */
+
+export const PASSWORD_RESET_TTL_MS =
+  60 * 60 * 1000;
+
 const PASSWORD_RESET_MESSAGE =
   "If an account exists and email delivery succeeds, a password reset link will be sent.";
 
+const EMAIL_PATTERN =
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/* ========================================
+   Input Validation
+   ======================================== */
+
+function normalizeEmail(value) {
+  return typeof value === "string"
+    ? value.trim().toLowerCase()
+    : "";
+}
+
+function isValidEmail(email) {
+  return (
+    typeof email === "string" &&
+    email.length <= 254 &&
+    EMAIL_PATTERN.test(email)
+  );
+}
+
+function isValidName(name) {
+  return (
+    typeof name === "string" &&
+    name.trim().length > 0 &&
+    name.trim().length <= 80
+  );
+}
+
+/* ========================================
+   Rate Limiting
+   ======================================== */
+
+function createAuthRateLimiter(
+  limit,
+  message
+) {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: message,
+    },
+  });
+}
+
+/* ========================================
+   Password Reset Token
+   ======================================== */
+
 export function hashPasswordResetToken(token) {
-  return createHash("sha256").update(token).digest("hex");
+  return createHash("sha256")
+    .update(token)
+    .digest("hex");
 }
 
 function createPasswordResetToken() {
   return randomBytes(32).toString("hex");
 }
 
+/* ========================================
+   Frontend Application URL
+   ======================================== */
+
+function getApplicationUrl() {
+  const configuredUrl =
+    process.env.APP_URL?.trim() ||
+    process.env.CLIENT_URL
+      ?.split(",")[0]
+      ?.trim() ||
+    "http://localhost:5173";
+
+  const url = new URL(configuredUrl);
+
+  if (
+    !["http:", "https:"].includes(
+      url.protocol
+    ) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== "/"
+  ) {
+    throw new Error(
+      "Invalid frontend application URL"
+    );
+  }
+
+  if (
+    process.env.NODE_ENV === "production" &&
+    url.protocol !== "https:"
+  ) {
+    throw new Error(
+      "Production APP_URL must use HTTPS"
+    );
+  }
+
+  return url.origin;
+}
+
+/* ========================================
+   Authentication Token
+   ======================================== */
+
 function createAuthToken(user) {
+  const secret = process.env.JWT_SECRET;
+
+  if (
+    typeof secret !== "string" ||
+    !secret.trim()
+  ) {
+    throw new Error(
+      "Authentication is not configured"
+    );
+  }
+
+  const tokenVersion =
+    user.tokenVersion ?? 0;
+
+  if (
+    !Number.isSafeInteger(tokenVersion) ||
+    tokenVersion < 0
+  ) {
+    throw new Error(
+      "Invalid user session version"
+    );
+  }
+
   return jwt.sign(
-    { userId: user._id },
-    process.env.JWT_SECRET,
-    { expiresIn: "7d" }
+    {
+      userId: String(user._id),
+      tokenVersion,
+    },
+    secret,
+    {
+      expiresIn: "7d",
+      algorithm: "HS256",
+    }
   );
 }
 
+/* ========================================
+   Safe User Response
+   ======================================== */
+
 function formatUser(user) {
   return {
-    id: user.id,
+    id: user.id || String(user._id),
     name: user.name,
     email: user.email,
   };
 }
 
+/* ========================================
+   Authentication Router
+   ======================================== */
+
 export function createAuthRouter({
   UserModel = User,
-  emailConfigured = isPasswordResetEmailConfigured,
-  sendResetEmail = sendPasswordResetEmail,
+  emailConfigured =
+    isPasswordResetEmailConfigured,
+  sendResetEmail =
+    sendPasswordResetEmail,
 } = {}) {
   const router = express.Router();
 
-  router.post("/register", async (req, res, next) => {
-    try {
-      const { name, email, password } = req.body;
+  /* ========================================
+     POST /api/auth/register
+     ======================================== */
 
-      const hasValidName = Boolean(name?.trim());
-      const hasValidEmail = /^\S+@\S+\.\S+$/.test(email || "");
-      const hasValidPassword =
-        typeof password === "string" && password.length >= 8;
+  router.post(
+    "/register",
 
-      if (!hasValidName || !hasValidEmail || !hasValidPassword) {
-        return res.status(400).json({
-          error:
-            "Name, valid email and an 8-character password are required",
+    createAuthRateLimiter(
+      10,
+      "Too many registration attempts. Please try again later."
+    ),
+
+    async (req, res, next) => {
+      try {
+        const {
+          name,
+          email: rawEmail,
+          password,
+        } = req.body || {};
+
+        const email =
+          normalizeEmail(rawEmail);
+
+        if (
+          !isValidName(name) ||
+          !isValidEmail(email) ||
+          !isValidPassword(password)
+        ) {
+          return res.status(400).json({
+            error:
+              "A valid name of up to 80 characters, valid email and password of at least 8 characters and at most 72 UTF-8 bytes are required",
+          });
+        }
+
+        const user =
+          await UserModel.create({
+            name: name.trim(),
+            email,
+            password,
+          });
+
+        return res.status(201).json({
+          token: createAuthToken(user),
+          user: formatUser(user),
         });
+      } catch (error) {
+        if (error.code === 11000) {
+          return res.status(409).json({
+            error:
+              "Unable to register with this email address",
+          });
+        }
+
+        return next(error);
       }
-
-      const user = await UserModel.create({ name, email, password });
-
-      res.status(201).json({
-        token: createAuthToken(user),
-        user: formatUser(user),
-      });
-    } catch (error) {
-      next(error);
     }
-  });
+  );
 
-  router.post("/login", async (req, res, next) => {
-    try {
-      const { email, password } = req.body;
+  /* ========================================
+     POST /api/auth/login
+     ======================================== */
 
-      const user = await UserModel
-        .findOne({ email })
-        .select("+password");
+  router.post(
+    "/login",
 
-      const isPasswordValid =
-        user &&
-        await user.comparePassword(password || "");
+    createAuthRateLimiter(
+      20,
+      "Too many login attempts. Please try again later."
+    ),
 
-      if (!isPasswordValid) {
-        return res.status(401).json({
-          error: "Invalid email or password",
+    async (req, res, next) => {
+      try {
+        const {
+          email: rawEmail,
+          password,
+        } = req.body || {};
+
+        const email =
+          normalizeEmail(rawEmail);
+
+        if (
+          !isValidEmail(email) ||
+          typeof password !== "string" ||
+          password.length === 0 ||
+          Buffer.byteLength(
+            password,
+            "utf8"
+          ) > 72
+        ) {
+          return res.status(401).json({
+            error:
+              "Invalid email or password",
+          });
+        }
+
+        const user = await UserModel
+          .findOne({ email })
+          .select(
+            "+password +tokenVersion"
+          );
+
+        const isPasswordValid =
+          user &&
+          (await user.comparePassword(
+            password
+          ));
+
+        if (!isPasswordValid) {
+          return res.status(401).json({
+            error:
+              "Invalid email or password",
+          });
+        }
+
+        return res.json({
+          token: createAuthToken(user),
+          user: formatUser(user),
         });
+      } catch (error) {
+        return next(error);
       }
-
-      res.json({
-        token: createAuthToken(user),
-        user: formatUser(user),
-      });
-    } catch (error) {
-      next(error);
     }
-  });
+  );
+
+  /* ========================================
+     POST /api/auth/forgot-password
+     ======================================== */
 
   router.post(
     "/forgot-password",
-    rateLimit({
-      windowMs: 15 * 60 * 1000,
-      limit: 5,
-      standardHeaders: true,
-      legacyHeaders: false,
-    }),
+
+    createAuthRateLimiter(
+      5,
+      "Too many password recovery requests. Please try again later."
+    ),
+
     async (req, res, next) => {
       try {
-        const email =
-          typeof req.body?.email === "string"
-            ? req.body.email.trim().toLowerCase()
-            : "";
+        const email = normalizeEmail(
+          req.body?.email
+        );
 
-        if (!/^\S+@\S+\.\S+$/.test(email)) {
-          return res.status(400).json({ error: "A valid email is required" });
+        if (!isValidEmail(email)) {
+          return res.status(400).json({
+            error:
+              "A valid email is required",
+          });
         }
 
         if (!emailConfigured()) {
           return res.status(503).json({
             error:
-              "Password recovery email is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS and EMAIL_FROM using an SMTP email provider.",
+              "Password recovery is temporarily unavailable. Please try again later.",
           });
         }
 
-        const user = await UserModel.findOne({ email });
+        const applicationUrl =
+          getApplicationUrl();
+
+        const user =
+          await UserModel.findOne({
+            email,
+          });
+
         if (user) {
-          const token = createPasswordResetToken();
-          const tokenHash = hashPasswordResetToken(token);
-          user.passwordResetTokenHash = tokenHash;
-          user.passwordResetExpiresAt = new Date(
-            Date.now() + PASSWORD_RESET_TTL_MS
-          );
+          const token =
+            createPasswordResetToken();
+
+          const tokenHash =
+            hashPasswordResetToken(token);
+
+          user.passwordResetTokenHash =
+            tokenHash;
+
+          user.passwordResetExpiresAt =
+            new Date(
+              Date.now() +
+                PASSWORD_RESET_TTL_MS
+            );
+
           await user.save();
 
-          const clientUrl = (
-            process.env.CLIENT_URL || "http://localhost:5173"
-          ).replace(/\/+$/, "");
+          const resetUrl = new URL(
+            "/reset-password",
+            applicationUrl
+          );
+
+          resetUrl.searchParams.set(
+            "token",
+            token
+          );
 
           try {
             await sendResetEmail(
               user.email,
-              `${clientUrl}/reset-password?token=${encodeURIComponent(token)}`
+              resetUrl.toString()
             );
           } catch (error) {
             try {
               await UserModel.updateOne(
-                { _id: user._id, passwordResetTokenHash: tokenHash },
+                {
+                  _id: user._id,
+                  passwordResetTokenHash:
+                    tokenHash,
+                },
                 {
                   $unset: {
                     passwordResetTokenHash: 1,
@@ -158,80 +410,139 @@ export function createAuthRouter({
             } catch (cleanupError) {
               console.error(
                 "Unable to clear an unsent password reset token",
-                cleanupError.name || "unknown error"
+                cleanupError.name ||
+                  "unknown error"
               );
             }
+
             console.error(
               "Password reset email delivery failed",
-              error.code || error.name || "unknown error"
+              error.code ||
+                error.name ||
+                "unknown error"
             );
           }
         }
 
-        res.status(202).json({ message: PASSWORD_RESET_MESSAGE });
+        return res.status(202).json({
+          message: PASSWORD_RESET_MESSAGE,
+        });
       } catch (error) {
-        next(error);
+        return next(error);
       }
     }
   );
 
+  /* ========================================
+     POST /api/auth/reset-password
+     ======================================== */
+
   router.post(
     "/reset-password",
-    rateLimit({
-      windowMs: 15 * 60 * 1000,
-      limit: 10,
-      standardHeaders: true,
-      legacyHeaders: false,
-    }),
+
+    createAuthRateLimiter(
+      10,
+      "Too many password reset attempts. Please try again later."
+    ),
+
     async (req, res, next) => {
       try {
-        const { token, password } = req.body || {};
+        const {
+          token,
+          password,
+        } = req.body || {};
 
         if (
           typeof token !== "string" ||
           !/^[a-f0-9]{64}$/i.test(token) ||
-          typeof password !== "string" ||
-          password.length < 8
+          !isValidPassword(password)
         ) {
           return res.status(400).json({
             error:
-              "A valid reset token and a password of at least 8 characters are required",
+              "A valid reset token and a password of at least 8 characters and at most 72 UTF-8 bytes are required",
           });
         }
 
-        const user = await UserModel.findOneAndUpdate(
-          {
-            passwordResetTokenHash: hashPasswordResetToken(token),
-            passwordResetExpiresAt: { $gt: new Date() },
-          },
-          {
-            $set: { password: await hashPassword(password) },
-            $unset: {
-              passwordResetTokenHash: 1,
-              passwordResetExpiresAt: 1,
+        const hashedPassword =
+          await hashPassword(password);
+
+        /*
+         * Atomic password reset:
+         * 1. Validate reset token.
+         * 2. Validate expiration.
+         * 3. Update password.
+         * 4. Revoke existing JWT sessions.
+         * 5. Remove used reset token.
+         */
+
+        const user =
+          await UserModel.findOneAndUpdate(
+            {
+              passwordResetTokenHash:
+                hashPasswordResetToken(
+                  token
+                ),
+
+              passwordResetExpiresAt: {
+                $gt: new Date(),
+              },
             },
-          },
-          { runValidators: true }
-        );
+            {
+              $set: {
+                password: hashedPassword,
+              },
+
+              $inc: {
+                tokenVersion: 1,
+              },
+
+              $unset: {
+                passwordResetTokenHash: 1,
+                passwordResetExpiresAt: 1,
+              },
+            },
+            {
+              runValidators: true,
+            }
+          );
 
         if (!user) {
           return res.status(400).json({
-            error: "This password reset link is invalid or has expired",
+            error:
+              "This password reset link is invalid or has expired",
           });
         }
 
-        res.json({ message: "Password has been reset. You can now log in." });
+        return res.json({
+          message:
+            "Password has been reset. You can now log in.",
+        });
       } catch (error) {
-        next(error);
+        return next(error);
       }
     }
   );
 
-  router.get("/me", requireAuth, (req, res) => {
-    res.json({ user: req.user });
-  });
+  /* ========================================
+     GET /api/auth/me
+     ======================================== */
+
+  router.get(
+    "/me",
+    requireAuth,
+
+    (req, res) => {
+      return res.json({
+        user: req.user,
+      });
+    }
+  );
 
   return router;
 }
+
+/* ========================================
+   Export Router
+   ======================================== */
 
 export default createAuthRouter();

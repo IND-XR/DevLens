@@ -39,7 +39,14 @@ function createTestUserModel(user) {
       );
 
       if (!match) return null;
+
       Object.assign(match, update.$set);
+
+for (const [key, value] of Object.entries(
+  update.$inc || {}
+)) {
+  match[key] = (match[key] ?? 0) + value;
+}
       Object.keys(update.$unset).forEach((key) => delete match[key]);
       return match;
     },
@@ -131,6 +138,7 @@ test("password recovery is private, hashes the token, and consumes it once", asy
       password: "NewSecurePass456",
     });
     assert.equal(reset.status, 200);
+    assert.equal(user.tokenVersion, 1);
     assert.equal(
       await bcrypt.compare("NewSecurePass456", user.password),
       true
@@ -143,6 +151,7 @@ test("password recovery is private, hashes the token, and consumes it once", asy
       password: "AnotherSecurePass789",
     });
     assert.equal(replay.status, 400);
+    assert.equal(user.tokenVersion, 1);
     assert.equal(
       await bcrypt.compare("AnotherSecurePass789", user.password),
       false
@@ -179,7 +188,7 @@ test("expired tokens fail and missing SMTP configuration is reported", async () 
       email: user.email,
     });
     assert.equal(unavailable.status, 503);
-    assert.match(unavailable.body.error, /SMTP_HOST/);
+    assert.match(unavailable.body.error, /Password recovery is temporarily unavailable/);
     assert.equal(lookupCount, 0);
 
     const expired = await api.post("reset-password", {
