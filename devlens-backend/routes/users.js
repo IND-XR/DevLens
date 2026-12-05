@@ -9,6 +9,8 @@ import User, {
 
 import { requireAuth } from "../middleware/authMiddleware.js";
 
+import MongoRateLimitStore from "../services/mongoRateLimitStore.js";
+
 const router = express.Router();
 
 /* ========================================
@@ -18,30 +20,67 @@ const router = express.Router();
 router.use(requireAuth);
 
 /* ========================================
-   Rate Limiting
+   Distributed Rate Limiting
    ======================================== */
 
-const profileUpdateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    error:
-      "Too many profile update requests. Please try again later.",
-  },
-});
+function createUserRateLimiter(
+  namespace,
+  limit,
+  message
+) {
+  const useMongoStore =
+    process.env.VERCEL === "1" ||
+    process.env.NODE_ENV === "production" ||
+    process.env.DISTRIBUTED_RATE_LIMIT === "true";
 
-const passwordChangeLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    error:
-      "Too many password change attempts. Please try again later.",
-  },
-});
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+
+    limit,
+
+    keyGenerator: (req) => {
+      return String(req.user._id);
+    },
+
+    standardHeaders: true,
+
+    legacyHeaders: false,
+
+    message: {
+      error: message,
+    },
+
+    ...(useMongoStore
+      ? {
+          store: new MongoRateLimitStore(
+            namespace
+          ),
+        }
+      : {}),
+  });
+}
+
+/* ========================================
+   Profile Update Rate Limiter
+   ======================================== */
+
+const profileUpdateLimiter =
+  createUserRateLimiter(
+    "user-profile",
+    20,
+    "Too many profile update requests. Please try again later."
+  );
+
+/* ========================================
+   Password Change Rate Limiter
+   ======================================== */
+
+const passwordChangeLimiter =
+  createUserRateLimiter(
+    "user-password",
+    5,
+    "Too many password change attempts. Please try again later."
+  );
 
 /* ========================================
    Utility Functions
@@ -194,11 +233,11 @@ router.put(
         );
 
       if (!isCurrentPasswordValid) {
-  return res.status(400).json({
-    error: "Current password is incorrect",
-    code: "INCORRECT_CURRENT_PASSWORD",
-  });
-}
+        return res.status(400).json({
+          error: "Current password is incorrect",
+          code: "INCORRECT_CURRENT_PASSWORD",
+        });
+      }
 
       /* Hash the new password exactly once */
 
@@ -232,12 +271,12 @@ router.put(
       );
 
       if (result.matchedCount !== 1) {
-  return res.status(409).json({
-    error:
-      "Your password has changed. Please try again.",
-    code: "PASSWORD_UPDATE_CONFLICT",
-  });
-}
+        return res.status(409).json({
+          error:
+            "Your password has changed. Please try again.",
+          code: "PASSWORD_UPDATE_CONFLICT",
+        });
+      }
 
       return res.json({
         message: "Password updated",

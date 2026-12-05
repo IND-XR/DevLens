@@ -3,6 +3,7 @@ import express from "express";
 import { createHash, randomBytes } from "node:crypto";
 import jwt from "jsonwebtoken";
 import rateLimit from "express-rate-limit";
+import MongoRateLimitStore from "../services/mongoRateLimitStore.js";
 
 import User, {
   hashPassword,
@@ -59,20 +60,44 @@ function isValidName(name) {
    Rate Limiting
    ======================================== */
 
+
+/* ========================================
+   Distributed Authentication Rate Limiting
+   ======================================== */
+
 function createAuthRateLimiter(
+  namespace,
   limit,
   message
 ) {
+  const useMongoStore =
+    process.env.VERCEL === "1" ||
+    process.env.NODE_ENV === "production" ||
+    process.env.DISTRIBUTED_RATE_LIMIT === "true";
+
   return rateLimit({
     windowMs: 15 * 60 * 1000,
+
     limit,
+
     standardHeaders: true,
+
     legacyHeaders: false,
+
     message: {
       error: message,
     },
+
+    ...(useMongoStore
+      ? {
+          store: new MongoRateLimitStore(
+            namespace
+          ),
+        }
+      : {}),
   });
 }
+
 
 /* ========================================
    Password Reset Token
@@ -203,6 +228,7 @@ export function createAuthRouter({
     "/register",
 
     createAuthRateLimiter(
+        "auth-register",
       10,
       "Too many registration attempts. Please try again later."
     ),
@@ -261,6 +287,7 @@ export function createAuthRouter({
     "/login",
 
     createAuthRateLimiter(
+      "auth-login",
       20,
       "Too many login attempts. Please try again later."
     ),
@@ -327,6 +354,7 @@ export function createAuthRouter({
     "/forgot-password",
 
     createAuthRateLimiter(
+      "auth-forgot-password",
       5,
       "Too many password recovery requests. Please try again later."
     ),
@@ -441,6 +469,7 @@ export function createAuthRouter({
     "/reset-password",
 
     createAuthRateLimiter(
+        "auth-reset-password",
       10,
       "Too many password reset attempts. Please try again later."
     ),

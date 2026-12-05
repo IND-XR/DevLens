@@ -2,6 +2,10 @@
 import Repository from "../models/Repository.js";
 import CodeReview from "../models/CodeReview.js";
 import { enqueueAnalysis } from "./analysisQueue.js";
+
+import {
+  withDistributedLock,
+} from "./distributedLockService.js";
 import * as github from "../lib/github.js";
 import * as sourceEngine from "./sourceAnalysisService.js";
 
@@ -38,8 +42,11 @@ const MAX_MANIFESTS = 20;
 
 const MAX_REPORT_BYTES = 12 * 1024 * 1024;
 
+/* ========================================
+   Local Analysis Statistics
+   ======================================== */
+
 const activeAnalyses = new Map();
-const activeDeletions = new Set();
 
 /* ========================================
    Utility Functions
@@ -2294,6 +2301,23 @@ performanceAnalysis:
   };
 }
 
+
+/* ========================================
+   Repository Distributed Lock Key
+   ======================================== */
+
+function createRepositoryLockKey(
+  userId,
+  canonicalUrl
+) {
+  return [
+    "devlens",
+    "repository",
+    String(userId),
+    canonicalUrl,
+  ].join(":");
+}
+
 /* ========================================
    Public Repository Analysis Function
    ======================================== */
@@ -2329,51 +2353,49 @@ export async function analyzeRepository(
   const options =
     getAnalysisOptions(requestedOptions);
 
-  const analysisKey = [
-    String(userId),
-    canonicalUrl,
-  ].join(":");
-
-  if (activeDeletions.has(analysisKey)) {
-  throw httpError(
-    "Repository deletion is in progress",
-    409
-  );
-}
-
-  // Prevent duplicate analysis requests
-  if (activeAnalyses.has(analysisKey)) {
-    throw httpError(
-      "An analysis for this repository is already running",
-      409
-    );
-  }
-
-  const operation = enqueueAnalysis(
-  () =>
-    executeAnalysis(
-      canonicalUrl,
+  const analysisKey =
+    createRepositoryLockKey(
       userId,
-      owner,
-      repo,
-      options
-    )
-);
+      canonicalUrl
+    );
 
-  activeAnalyses.set(
+  /* ========================================
+     Distributed Repository Protection
+     ======================================== */
+
+  return withDistributedLock(
     analysisKey,
-    operation
-  );
+    "analysis",
+    async () => {
+      const operation = enqueueAnalysis(
+        () =>
+          executeAnalysis(
+            canonicalUrl,
+            userId,
+            owner,
+            repo,
+            options
+          )
+      );
 
-  try {
-    return await operation;
-  } finally {
-    activeAnalyses.delete(analysisKey);
-  }
+      activeAnalyses.set(
+        analysisKey,
+        operation
+      );
+
+      try {
+        return await operation;
+      } finally {
+        activeAnalyses.delete(
+          analysisKey
+        );
+      }
+    }
+  );
 }
 
 /* ========================================
-   Active Analysis Information
+   Local Active Analysis Information
    ======================================== */
 
 export function getActiveAnalysisCount() {
@@ -2381,47 +2403,62 @@ export function getActiveAnalysisCount() {
 }
 
 /* ========================================
-   Default Export
+   Distributed Repository Deletion Lock
    ======================================== */
-  
-   export async function withRepositoryDeletionLock(
+
+export async function withRepositoryDeletionLock(
   githubUrl,
   userId,
   operation
 ) {
+  if (!userId) {
+    throw httpError(
+      "Authentication is required",
+      401
+    );
+  }
+
+  if (
+    typeof githubUrl !== "string" ||
+    !githubUrl.trim()
+  ) {
+    throw httpError(
+      "A valid GitHub repository URL is required",
+      400
+    );
+  }
+
+  if (typeof operation !== "function") {
+    throw httpError(
+      "Invalid repository deletion operation",
+      500
+    );
+  }
+
   const { owner, repo } =
     github.parseGithubUrl(githubUrl.trim());
 
   const canonicalUrl =
     `https://github.com/${owner.toLowerCase()}/${repo.toLowerCase()}`;
 
-  const analysisKey = [
-    String(userId),
-    canonicalUrl,
-  ].join(":");
-
-  if (activeAnalyses.has(analysisKey)) {
-    throw httpError(
-      "Cannot delete repository while analysis is running",
-      409
+  const analysisKey =
+    createRepositoryLockKey(
+      userId,
+      canonicalUrl
     );
-  }
 
-  if (activeDeletions.has(analysisKey)) {
-    throw httpError(
-      "Repository deletion is already in progress",
-      409
-    );
-  }
-
-  activeDeletions.add(analysisKey);
-
-  try {
-    return await operation();
-  } finally {
-    activeDeletions.delete(analysisKey);
-  }
+  return withDistributedLock(
+    analysisKey,
+    "deletion",
+    async () => {
+      return await operation();
+    }
+  );
 }
 
+/* ========================================
+   Default Export
+   ======================================== */
 
 export default analyzeRepository;
+

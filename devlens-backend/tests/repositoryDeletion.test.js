@@ -1,3 +1,4 @@
+
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -9,6 +10,7 @@ import User from "../models/User.js";
 import Repository from "../models/Repository.js";
 import CodeReview from "../models/CodeReview.js";
 import AIBatchCache from "../models/AIBatchCache.js";
+import AnalysisLock from "../models/AnalysisLock.js";
 
 import repositoriesRouter from "../routes/repositories.js";
 
@@ -17,6 +19,167 @@ import { errorMiddleware } from "../middleware/errorMiddleware.js";
 import {
   withRepositoryDeletionLock,
 } from "../services/analysisService.js";
+
+
+/* ========================================
+   Mock Distributed Lock Database
+   ======================================== */
+
+test.beforeEach((t) => {
+  const locks = new Map();
+
+  /* Mock MongoDB model initialization */
+
+  t.mock.method(
+    AnalysisLock,
+    "init",
+    async () => AnalysisLock
+  );
+
+  /* Mock atomic lock acquisition */
+
+  t.mock.method(
+    AnalysisLock,
+    "findOneAndUpdate",
+    async (filter, update, options) => {
+      const key = filter.key;
+
+      const existing = locks.get(key);
+
+      const now =
+        filter.expiresAt?.$lte ??
+        new Date();
+
+      if (
+        existing &&
+        existing.expiresAt.getTime() >
+          new Date(now).getTime()
+      ) {
+        if (options?.upsert) {
+          const error = new Error(
+            "Duplicate lock key"
+          );
+
+          error.code = 11000;
+
+          throw error;
+        }
+
+        return null;
+      }
+
+      const lock = {
+        key,
+        ...update.$setOnInsert,
+        ...update.$set,
+      };
+
+      locks.set(key, lock);
+
+      return { ...lock };
+    }
+  );
+
+  /* Mock lock release */
+
+  t.mock.method(
+    AnalysisLock,
+    "deleteOne",
+    async (filter) => {
+      const existing = locks.get(
+        filter.key
+      );
+
+      if (
+        !existing ||
+        existing.ownerToken !==
+          filter.ownerToken
+      ) {
+        return {
+          acknowledged: true,
+          deletedCount: 0,
+        };
+      }
+
+      locks.delete(filter.key);
+
+      return {
+        acknowledged: true,
+        deletedCount: 1,
+      };
+    }
+  );
+
+  /* Mock lock renewal */
+
+  t.mock.method(
+    AnalysisLock,
+    "updateOne",
+    async (filter, update) => {
+      const existing = locks.get(
+        filter.key
+      );
+
+      const now =
+        filter.expiresAt?.$gt ??
+        new Date();
+
+      if (
+        !existing ||
+        existing.ownerToken !==
+          filter.ownerToken ||
+        existing.expiresAt.getTime() <=
+          new Date(now).getTime()
+      ) {
+        return {
+          acknowledged: true,
+          matchedCount: 0,
+          modifiedCount: 0,
+        };
+      }
+
+      locks.set(filter.key, {
+        ...existing,
+        ...update.$set,
+      });
+
+      return {
+        acknowledged: true,
+        matchedCount: 1,
+        modifiedCount: 1,
+      };
+    }
+  );
+
+  /* Mock active lock lookup */
+
+  t.mock.method(
+    AnalysisLock,
+    "exists",
+    async (filter) => {
+      const existing = locks.get(
+        filter.key
+      );
+
+      const now =
+        filter.expiresAt?.$gt ??
+        new Date();
+
+      if (
+        !existing ||
+        existing.expiresAt.getTime() <=
+          new Date(now).getTime()
+      ) {
+        return null;
+      }
+
+      return {
+        _id: filter.key,
+      };
+    }
+  );
+});
+
 
 /* ========================================
    Test Configuration

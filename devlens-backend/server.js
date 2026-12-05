@@ -24,6 +24,9 @@ const PORT = Number(process.env.PORT || 5000);
 const IS_PRODUCTION =
   process.env.NODE_ENV === "production";
 
+const IS_VERCEL =
+  process.env.VERCEL === "1";
+
 let server = null;
 let isShuttingDown = false;
 
@@ -33,9 +36,12 @@ let isShuttingDown = false;
 
 function validateEnvironment() {
   if (
-    !Number.isInteger(PORT) ||
-    PORT < 1 ||
-    PORT > 65535
+    !IS_VERCEL &&
+    (
+      !Number.isInteger(PORT) ||
+      PORT < 1 ||
+      PORT > 65535
+    )
   ) {
     throw new Error("Invalid PORT configuration.");
   }
@@ -53,7 +59,7 @@ function validateEnvironment() {
     }
   }
 
-  if (IS_PRODUCTION) {
+  if (IS_PRODUCTION || IS_VERCEL) {
     if (process.env.JWT_SECRET.trim().length < 32) {
       throw new Error(
         "Production JWT_SECRET must contain at least 32 characters."
@@ -109,7 +115,7 @@ function validateOrigin(value, name) {
   }
 
   if (
-    IS_PRODUCTION &&
+    (IS_PRODUCTION || IS_VERCEL) &&
     url.protocol !== "https:"
   ) {
     throw new Error(
@@ -202,6 +208,58 @@ app.use(
 );
 
 /* ========================================
+   Serverless Database Initialization
+   ======================================== */
+
+app.use(async (req, res, next) => {
+  if (isShuttingDown) {
+    res.set("Cache-Control", "no-store");
+
+    return res.status(503).json({
+      success: false,
+      message: "Service temporarily unavailable.",
+      code: "SERVICE_UNAVAILABLE",
+    });
+  }
+
+  try {
+    if (IS_VERCEL) {
+      validateEnvironment();
+      validateOrigins();
+    }
+
+    if (mongoose.connection.readyState !== 1) {
+      await connectDatabase();
+    }
+
+    return next();
+  } catch (error) {
+    console.error(
+      "[Server] Database or configuration unavailable."
+    );
+
+    res.set("Cache-Control", "no-store");
+
+    if (req.path === "/api/health") {
+      return res.status(503).json({
+        status: "unavailable",
+        service: "DevLens API",
+        database:
+          mongoose.connection.readyState === 1
+            ? "connected"
+            : "disconnected",
+      });
+    }
+
+    return res.status(503).json({
+      success: false,
+      message: "Service temporarily unavailable.",
+      code: "SERVICE_UNAVAILABLE",
+    });
+  }
+});
+
+/* ========================================
    Health Check
    ======================================== */
 
@@ -257,11 +315,11 @@ app.use((req, res) => {
 app.use(errorMiddleware);
 
 /* ========================================
-   Graceful Shutdown
+   Graceful Shutdown — Local Server Only
    ======================================== */
 
 async function shutdown(signal) {
-  if (isShuttingDown) {
+  if (IS_VERCEL || isShuttingDown) {
     return;
   }
 
@@ -318,13 +376,12 @@ async function shutdown(signal) {
 }
 
 /* ========================================
-   Start Server
+   Start Local Server
    ======================================== */
 
 async function startServer() {
   try {
     validateEnvironment();
-
     validateOrigins();
 
     await connectDatabase();
@@ -352,6 +409,8 @@ async function startServer() {
               : "development"
           }`
         );
+
+        console.log("Runtime: Node.js");
 
         console.log(`Port: ${PORT}`);
 
@@ -397,4 +456,16 @@ async function startServer() {
   }
 }
 
-startServer();
+/* ========================================
+   Runtime Selection
+   ======================================== */
+
+if (!IS_VERCEL) {
+  startServer();
+}
+
+/* ========================================
+   Vercel Application Export
+   ======================================== */
+
+export default app;

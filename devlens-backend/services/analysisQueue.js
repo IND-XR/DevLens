@@ -1,14 +1,17 @@
 
+import {
+  acquireLock,
+  releaseLock,
+} from "./distributedLockService.js";
+
 /* ========================================
-   DevLens - Global Analysis Queue
+   DevLens - Distributed Analysis Queue
    ======================================== */
 
 const pendingJobs = [];
 
 let activeJobs = 0;
-
 let completedJobs = 0;
-
 let failedJobs = 0;
 
 /* ========================================
@@ -26,9 +29,12 @@ function positiveInteger(value, fallback) {
 
 function getConfig() {
   return {
-    maxConcurrent: positiveInteger(
-      process.env.MAX_CONCURRENT_ANALYSES,
-      1
+    maxConcurrent: Math.min(
+      positiveInteger(
+        process.env.MAX_CONCURRENT_ANALYSES,
+        1
+      ),
+      5
     ),
 
     maxQueueSize: positiveInteger(
@@ -40,6 +46,8 @@ function getConfig() {
       process.env.ANALYSIS_QUEUE_TIMEOUT_MS,
       30000
     ),
+
+    pollIntervalMs: 1000,
   };
 }
 
@@ -55,52 +63,131 @@ function queueError(message, statusCode) {
 }
 
 /* ========================================
-   Process Pending Jobs
+   Delay Utility
    ======================================== */
 
-function processQueue() {
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/* ========================================
+   Acquire Global Analysis Slot
+   ======================================== */
+
+async function acquireAnalysisSlot(deadline) {
   const config = getConfig();
 
-  while (
-    activeJobs < config.maxConcurrent &&
-    pendingJobs.length > 0
-  ) {
-    const job = pendingJobs.shift();
+  while (Date.now() < deadline) {
+    for (
+      let slot = 0;
+      slot < config.maxConcurrent;
+      slot++
+    ) {
+      if (Date.now() >= deadline) {
+        break;
+      }
 
-    clearTimeout(job.timer);
+      const lock = await acquireLock(
+        `devlens:analysis-slot:${slot}`,
+        "queue"
+      );
+
+      if (lock) {
+        if (Date.now() >= deadline) {
+          await releaseLock(lock);
+          break;
+        }
+
+        return lock;
+      }
+    }
+
+    const remaining = deadline - Date.now();
+
+    if (remaining <= 0) {
+      break;
+    }
+
+    await sleep(
+      Math.min(
+        config.pollIntervalMs +
+          Math.floor(Math.random() * 250),
+        remaining
+      )
+    );
+  }
+
+  throw queueError(
+    "Analysis queue wait time exceeded. Please try again later.",
+    503
+  );
+}
+
+/* ========================================
+   Execute Analysis Job
+   ======================================== */
+
+async function executeJob(job) {
+  let lock = null;
+  let started = false;
+
+  try {
+    lock = await acquireAnalysisSlot(
+      job.deadline
+    );
+
+    const index = pendingJobs.indexOf(job);
+
+    if (index !== -1) {
+      pendingJobs.splice(index, 1);
+    }
 
     activeJobs++;
+    started = true;
 
     console.info(
-      "[queue] started active=%d waiting=%d",
+      "[queue] started local_active=%d local_waiting=%d",
       activeJobs,
       pendingJobs.length
     );
 
-    Promise.resolve()
-      .then(() => job.operation())
-      .then(
-        (result) => {
-          completedJobs++;
-          job.resolve(result);
-        },
+    const result = await job.operation();
 
-        (error) => {
-          failedJobs++;
-          job.reject(error);
-        }
-      )
-      .finally(() => {
-        activeJobs--;
+    completedJobs++;
 
-        console.info(
-          "[queue] finished active=%d waiting=%d",
-          activeJobs,
-          pendingJobs.length
+    return result;
+  } catch (error) {
+    failedJobs++;
+
+    throw error;
+  } finally {
+    const index = pendingJobs.indexOf(job);
+
+    if (index !== -1) {
+      pendingJobs.splice(index, 1);
+    }
+
+    if (started) {
+      activeJobs--;
+    }
+
+    if (lock) {
+      try {
+        await releaseLock(lock);
+      } catch {
+        console.error(
+          "[queue] Lock release failed. Expiry recovery will apply."
         );
+      }
+    }
 
-        processQueue();
-      });
+    console.info(
+      "[queue] finished local_active=%d local_waiting=%d",
+      activeJobs,
+      pendingJobs.length
+    );
   }
 }
 
@@ -131,48 +218,24 @@ export function enqueueAnalysis(operation) {
     );
   }
 
-  return new Promise((resolve, reject) => {
-    const job = {
-      operation,
+  const job = {
+    operation,
 
-      resolve,
+    queuedAt: Date.now(),
 
-      reject,
+    deadline:
+      Date.now() + config.maxWaitMs,
+  };
 
-      queuedAt: Date.now(),
+  pendingJobs.push(job);
 
-      timer: null,
-    };
+  console.info(
+    "[queue] added local_active=%d local_waiting=%d",
+    activeJobs,
+    pendingJobs.length
+  );
 
-    job.timer = setTimeout(() => {
-      const index = pendingJobs.indexOf(job);
-
-      if (index === -1) {
-        return;
-      }
-
-      pendingJobs.splice(index, 1);
-
-      reject(
-        queueError(
-          "Analysis queue wait time exceeded. Please try again later.",
-          503
-        )
-      );
-
-      processQueue();
-    }, config.maxWaitMs);
-
-    pendingJobs.push(job);
-
-    console.info(
-      "[queue] added active=%d waiting=%d",
-      activeJobs,
-      pendingJobs.length
-    );
-
-    processQueue();
-  });
+  return executeJob(job);
 }
 
 /* ========================================
@@ -196,6 +259,10 @@ export function getQueueStats() {
     maxQueueSize: config.maxQueueSize,
 
     maxWaitMs: config.maxWaitMs,
+
+    mode: "mongodb-distributed",
+
+    statisticsScope: "local-instance",
   };
 }
 

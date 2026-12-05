@@ -1,7 +1,9 @@
 import express from "express";
 import mongoose from "mongoose";
 import sourceExplorerRouter from "./sourceExplorer.js";
-import rateLimit from "express-rate-limit";
+import {
+  analysisRateLimiter,
+} from "../middleware/rateLimitMiddleware.js";
 import { z } from "zod";
 
 import Repository from "../models/Repository.js";
@@ -17,35 +19,6 @@ import AIBatchCache from "../models/AIBatchCache.js";
 import { getAIAvailability } from "../lib/aiProviderManager.js";
 
 const router = express.Router();
-
-const configuredDailyLimit = Number(
-  process.env.DAILY_ANALYSIS_LIMIT ?? 3
-);
-
-const dailyLimit =
-  Number.isSafeInteger(configuredDailyLimit) &&
-  configuredDailyLimit > 0
-    ? configuredDailyLimit
-    : 3;
-
-
-const analysisLimiter = rateLimit({
-  windowMs: 24 * 60 * 60 * 1000,
-
-  max: dailyLimit,
-
-  keyGenerator: (req) => {
-    return String(req.user._id);
-  },
-
-  message: {
-  error: `Daily analysis limit reached. You can submit up to ${dailyLimit} analysis requests every 24 hours.`,
-  code: "ANALYSIS_LIMIT_REACHED",
-},
-
-  standardHeaders: true,
-  legacyHeaders: false,
-});
 
 const analyzeRequestSchema = z.object({
   githubUrl: z.string().trim().max(2048).url(),
@@ -593,7 +566,7 @@ router.get("/", async (req, res, next) => {
 
 router.post(
   "/analyze",
-  analysisLimiter,
+  analysisRateLimiter,
   async (req, res, next) => {
     try {
       const parsed = analyzeRequestSchema.safeParse(
@@ -637,7 +610,7 @@ router.post(
 
 router.post(
   "/:id/resume",
-  analysisLimiter,
+  analysisRateLimiter,
   async (req, res, next) => {
     try {
       const { id } = req.params;
@@ -958,7 +931,7 @@ router.delete("/:id", async (req, res, next) => {
 
 router.post(
   "/:id/reanalyze",
-  analysisLimiter,
+  analysisRateLimiter,
   async (req, res, next) => {
     try {
       const { id } = req.params;
